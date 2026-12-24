@@ -1,0 +1,776 @@
+openapi: 3.1.0
+info:
+  title: API de Envio de E-mails
+  version: 1.0.0
+  description: |
+    API HTTP REST assíncrona para envio unitário e em lote, agendamento, cancelamento
+    e consulta de status de processamento/auditoria de e-mails (v1).
+
+    Principais características:
+    - Autenticação obrigatória via cabeçalho `X-API-Key`.
+    - Processamento assíncrono com resposta `202 Accepted`.
+    - Validação de lote *all-or-nothing* (1 a 5 e-mails por requisição).
+    - Idempotência opcional via cabeçalho `Idempotency-Key` (janela de 24 horas).
+    - Endereços `bcc` nunca são expostos em respostas de consulta.
+
+servers:
+  - url: https://api.exemplo.com
+    description: Produção (HTTPS obrigatório)
+  - url: http://localhost:3000
+    description: Desenvolvimento local
+
+tags:
+  - name: Emails
+    description: Envio, consulta e cancelamento de e-mails
+  - name: Batches
+    description: Envio em lote e consulta de lotes
+  - name: Health
+    description: Verificação de saúde e prontidão do serviço
+
+security:
+  - ApiKeyAuth: []
+
+paths:
+  /v1/emails:
+    post:
+      tags: [Emails]
+      operationId: createEmail
+      summary: Enfileirar ou agendar um e-mail
+      description: |
+        Valida o payload, persiste a solicitação para auditoria e enfileira o disparo
+        de forma assíncrona (ou agenda quando `scheduled_at` é informado).
+        O tamanho total do corpo HTTP não pode exceder 10 MB.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailRequest'
+            examples:
+              transacional:
+                summary: E-mail transacional imediato
+                value:
+                  from: noreply@empresa.com.br
+                  to:
+                    - cliente@dominio.com
+                  subject: Confirmação de cadastro
+                  category: transacional
+                  body_text: Seu cadastro foi concluído com sucesso.
+                  body_html: "<p>Seu cadastro foi <strong>concluído</strong> com sucesso.</p>"
+              agendado_com_anexo:
+                summary: E-mail agendado com anexo
+                value:
+                  from: alertas@empresa.com.br
+                  to:
+                    - equipe@empresa.com.br
+                  cc:
+                    - gestao@empresa.com.br
+                  subject: Relatório diário
+                  category: alerta
+                  scheduled_at: "2026-12-24T12:00:00Z"
+                  body_text: Segue em anexo o relatório diário.
+                  attachments:
+                    - filename: relatorio.pdf
+                      content_type: application/pdf
+                      content_base64: JVBERi0xLjQK
+      responses:
+        '202':
+          description: Solicitação aceita e registrada para processamento assíncrono.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/XRateLimitReset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailAcceptedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/ConflictIdempotency'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /v1/emails/batch:
+    post:
+      tags: [Batches]
+      operationId: createEmailBatch
+      summary: Enfileirar ou agendar um lote de até 5 e-mails
+      description: |
+        Aceita entre 1 e 5 e-mails em uma única requisição. A validação é *all-or-nothing*:
+        se qualquer item falhar na validação estrutural ou autorização de domínio (`from`),
+        nenhum e-mail do lote é aceito. Após `202 Accepted`, o processamento de cada e-mail
+        é independente.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchEmailRequest'
+      responses:
+        '202':
+          description: Lote aceito para processamento assíncrono.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/XRateLimitReset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchAcceptedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/ConflictIdempotency'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /v1/emails/{tracking_id}:
+    get:
+      tags: [Emails]
+      operationId: getEmailStatus
+      summary: Consultar status e metadados de auditoria de um e-mail
+      description: |
+        Retorna o status atual de processamento/envio e metadados permitidos.
+        Por privacidade (RN07), endereços em `bcc` não são retornados — apenas `bcc_count`.
+        Recursos pertencentes a outra API Key retornam `404 Not Found`.
+      parameters:
+        - $ref: '#/components/parameters/TrackingIdPath'
+      responses:
+        '200':
+          description: Registro encontrado.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/XRateLimitReset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /v1/emails/{tracking_id}/cancel:
+    post:
+      tags: [Emails]
+      operationId: cancelEmail
+      summary: Cancelar um e-mail agendado ou ainda pendente
+      description: |
+        Tenta cancelar atomicamente um e-mail que esteja em `AGENDADO` ou `PENDENTE`
+        (desde que nenhum worker tenha iniciado o envio).
+        Caso já esteja em `PROCESSANDO`, `ENVIADO`, `FALHA` ou `CANCELADO`, retorna `409 Conflict`.
+      parameters:
+        - $ref: '#/components/parameters/TrackingIdPath'
+      responses:
+        '200':
+          description: E-mail cancelado com sucesso.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/XRateLimitReset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailCancelResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: O e-mail não pode mais ser cancelado no estado atual.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: EMAIL_NOT_CANCELLABLE
+                  message: E-mail no estado PROCESSANDO não pode ser cancelado.
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /v1/batches/{batch_id}:
+    get:
+      tags: [Batches]
+      operationId: getBatchStatus
+      summary: Consultar status de um lote e seus e-mails
+      description: |
+        Retorna os metadados do lote, um resumo de contagem por status e a lista de
+        e-mails associados com seus respectivos `tracking_id`.
+        Recursos pertencentes a outra API Key retornam `404 Not Found`.
+      parameters:
+        - $ref: '#/components/parameters/BatchIdPath'
+      responses:
+        '200':
+          description: Lote encontrado.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/XRateLimitReset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Processo da API ativo.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+
+  /ready:
+    get:
+      tags: [Health]
+      operationId: getReadiness
+      summary: Readiness probe
+      description: Verifica conectividade com dependências essenciais (PostgreSQL, Redis e storage).
+      security: []
+      responses:
+        '200':
+          description: Serviço pronto para receber tráfego.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+        '503':
+          description: Uma ou mais dependências indisponíveis.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Chave de API atribuída ao consumidor. Nunca enviar no corpo ou na query string.
+
+  parameters:
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Chave opcional para evitar duplicação de envio em retentativas HTTP (válida por 24 horas por API Key).
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    TrackingIdPath:
+      name: tracking_id
+      in: path
+      required: true
+      description: Identificador único do e-mail.
+      schema:
+        type: string
+        format: uuid
+    BatchIdPath:
+      name: batch_id
+      in: path
+      required: true
+      description: Identificador único do lote.
+      schema:
+        type: string
+        format: uuid
+
+  headers:
+    RetryAfter:
+      description: Segundos até que o cliente possa tentar novamente.
+      schema:
+        type: integer
+        minimum: 1
+    XRateLimitLimit:
+      description: Limite máximo de requisições por janela (padrão 60/min).
+      schema:
+        type: integer
+    XRateLimitRemaining:
+      description: Requisições restantes na janela atual.
+      schema:
+        type: integer
+    XRateLimitReset:
+      description: Timestamp Unix (segundos) em que a janela é reiniciada.
+      schema:
+        type: integer
+
+  schemas:
+    EmailCategory:
+      type: string
+      enum: [transacional, alerta, marketing]
+      default: transacional
+      description: Categoria de envio usada para priorização e isolamento de filas.
+
+    EmailStatus:
+      type: string
+      enum: [PENDENTE, AGENDADO, PROCESSANDO, ENVIADO, FALHA, CANCELADO]
+      description: |
+        - `PENDENTE`: recebido e aguardando processamento imediato.
+        - `AGENDADO`: aguardando o horário `scheduled_at`.
+        - `PROCESSANDO`: em tentativa ativa com o servidor SMTP.
+        - `ENVIADO`: aceito pelo servidor SMTP de destino/relay.
+        - `FALHA`: erro permanente ou tentativas esgotadas.
+        - `CANCELADO`: cancelado antes do início do envio.
+
+    Attachment:
+      type: object
+      additionalProperties: false
+      required: [filename, content_type, content_base64]
+      properties:
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Nome do arquivo sem CRLF; extensões executáveis/perigosas são bloqueadas.
+        content_type:
+          type: string
+          minLength: 3
+          maxLength: 127
+          description: Tipo MIME permitido (validado também por magic bytes).
+        content_base64:
+          type: string
+          minLength: 1
+          contentEncoding: base64
+          description: Conteúdo do arquivo em Base64 válido. Soma decodificada por e-mail limitada a 7,5 MB.
+
+    EmailRequest:
+      type: object
+      additionalProperties: false
+      required: [from, to, subject]
+      anyOf:
+        - required: [body_text]
+        - required: [body_html]
+      properties:
+        from:
+          type: string
+          format: email
+          maxLength: 320
+          description: Remetente (`addr-spec`). Deve pertencer a domínio autorizado para a API Key (RN03).
+        to:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: string
+            format: email
+            maxLength: 320
+          description: Destinatários principais. A soma `to` + `cc` + `bcc` não pode ultrapassar 50.
+        cc:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            format: email
+            maxLength: 320
+          description: Destinatários em cópia.
+        bcc:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            format: email
+            maxLength: 320
+          description: Destinatários em cópia oculta (nunca expostos em consultas ou logs).
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Assunto do e-mail (protegido contra injeção CRLF).
+        body_text:
+          type: string
+          minLength: 1
+          maxLength: 1048576
+          description: Conteúdo em texto puro (máx. 1 MB). Obrigatório se `body_html` não for informado.
+        body_html:
+          type: string
+          minLength: 1
+          maxLength: 1048576
+          description: Conteúdo em HTML sanitizado (máx. 1 MB). Obrigatório se `body_text` não for informado.
+        attachments:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/Attachment'
+        category:
+          $ref: '#/components/schemas/EmailCategory'
+        scheduled_at:
+          type: string
+          format: date-time
+          description: |
+            Data/hora futura em ISO 8601 com timezone explícito (normalizada para UTC).
+            Deve estar entre 1 minuto e 90 dias à frente do horário atual (RN02).
+
+    BatchEmailRequest:
+      type: object
+      additionalProperties: false
+      required: [emails]
+      properties:
+        emails:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/EmailRequest'
+
+    EmailAcceptedResponse:
+      type: object
+      required: [tracking_id, status, category, created_at]
+      properties:
+        tracking_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [PENDENTE, AGENDADO]
+        category:
+          $ref: '#/components/schemas/EmailCategory'
+        scheduled_at:
+          type: ['string', 'null']
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    BatchAcceptedResponse:
+      type: object
+      required: [batch_id, total_count, created_at, items]
+      properties:
+        batch_id:
+          type: string
+          format: uuid
+        total_count:
+          type: integer
+          minimum: 1
+          maximum: 5
+        created_at:
+          type: string
+          format: date-time
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EmailAcceptedResponse'
+
+    EmailStatusResponse:
+      type: object
+      required:
+        - tracking_id
+        - from
+        - to
+        - cc
+        - bcc_count
+        - subject
+        - category
+        - status
+        - attempt_count
+        - created_at
+        - updated_at
+      properties:
+        tracking_id:
+          type: string
+          format: uuid
+        batch_id:
+          type: ['string', 'null']
+          format: uuid
+        from:
+          type: string
+          format: email
+        to:
+          type: array
+          items:
+            type: string
+            format: email
+        cc:
+          type: array
+          items:
+            type: string
+            format: email
+        bcc_count:
+          type: integer
+          minimum: 0
+          description: Quantidade de destinatários ocultos (endereços omitidos por privacidade).
+        subject:
+          type: string
+        category:
+          $ref: '#/components/schemas/EmailCategory'
+        status:
+          $ref: '#/components/schemas/EmailStatus'
+        attempt_count:
+          type: integer
+          minimum: 0
+        next_retry_at:
+          type: ['string', 'null']
+          format: date-time
+        scheduled_at:
+          type: ['string', 'null']
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        sent_at:
+          type: ['string', 'null']
+          format: date-time
+        cancelled_at:
+          type: ['string', 'null']
+          format: date-time
+        error_code:
+          type: ['string', 'null']
+        error_message:
+          type: ['string', 'null']
+          description: Mensagem de erro sanitizada, quando houver falha.
+
+    EmailCancelResponse:
+      type: object
+      required: [tracking_id, status, cancelled_at]
+      properties:
+        tracking_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [CANCELADO]
+        cancelled_at:
+          type: string
+          format: date-time
+
+    BatchStatusResponse:
+      type: object
+      required: [batch_id, total_count, summary, created_at, items]
+      properties:
+        batch_id:
+          type: string
+          format: uuid
+        total_count:
+          type: integer
+          minimum: 1
+          maximum: 5
+        summary:
+          type: object
+          required: [PENDENTE, AGENDADO, PROCESSANDO, ENVIADO, FALHA, CANCELADO]
+          properties:
+            PENDENTE:
+              type: integer
+              minimum: 0
+            AGENDADO:
+              type: integer
+              minimum: 0
+            PROCESSANDO:
+              type: integer
+              minimum: 0
+            ENVIADO:
+              type: integer
+              minimum: 0
+            FALHA:
+              type: integer
+              minimum: 0
+            CANCELADO:
+              type: integer
+              minimum: 0
+        created_at:
+          type: string
+          format: date-time
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EmailStatusResponse'
+
+    ReadinessResponse:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ready, degraded]
+        checks:
+          type: object
+          properties:
+            database:
+              type: string
+              enum: [up, down]
+            redis:
+              type: string
+              enum: [up, down]
+            storage:
+              type: string
+              enum: [up, down]
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field:
+                    type: string
+                  reason:
+                    type: string
+
+  responses:
+    BadRequest:
+      description: Erro de validação estrutural ou regra de negócio (ex.: lote vazio/>5, anexos inválidos, agendamento fora da janela).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: Payload inválido.
+              details:
+                - field: scheduled_at
+                  reason: Deve estar entre 1 minuto e 90 dias no futuro.
+    Unauthorized:
+      description: Cabeçalho `X-API-Key` ausente, inválido ou revogado.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: UNAUTHORIZED
+              message: API Key ausente ou inválida.
+    Forbidden:
+      description: Domínio do remetente (`from`) não autorizado para esta API Key (RN03).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: SENDER_DOMAIN_FORBIDDEN
+              message: Domínio do remetente não autorizado para esta chave de API.
+    NotFound:
+      description: Recurso inexistente ou não pertencente à API Key autenticada.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: NOT_FOUND
+              message: Recurso não encontrado.
+    ConflictIdempotency:
+      description: "`Idempotency-Key` reutilizada com um payload diferente do original."
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: IDEMPOTENCY_KEY_CONFLICT
+              message: A chave de idempotência já foi usada com outro conteúdo de requisição.
+    PayloadTooLarge:
+      description: Requisição excede o limite de 10 MB ou anexos decodificados excedem 7,5 MB por e-mail.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: PAYLOAD_TOO_LARGE
+              message: Tamanho máximo de 10 MB excedido.
+    TooManyRequests:
+      description: Limite de requisições por minuto ou cota diária excedidos.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/XRateLimitLimit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/XRateLimitRemaining'
+        X-RateLimit-Reset:
+          $ref: '#/components/headers/XRateLimitReset'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: RATE_LIMIT_EXCEEDED
+              message: Limite de requisições excedido. Tente novamente em instantes.
+    InternalServerError:
+      description: Erro interno inesperado.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: INTERNAL_ERROR
+              message: Ocorreu um erro interno ao processar a solicitação.
