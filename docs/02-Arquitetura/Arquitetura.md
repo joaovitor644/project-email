@@ -69,6 +69,58 @@ flowchart LR
    - Todas as consultas/cancelamentos filtram por `api_key_id`; ausência ou pertencimento a outra chave retorna `404 Not Found`.
    - `bcc` nunca é retornado em respostas de consulta nem logado.
 
+### Fluxo de Sequência (Envio e Processamento)
+
+```mermaid
+sequenceDiagram
+    participant C as Cliente HTTP
+    participant A as API (Fastify)
+    participant PG as PostgreSQL
+    participant W as Worker de Envio
+    participant S as SMTP / Mailpit
+
+    C->>A: POST /v1/emails (X-API-Key)
+    A->>A: Autentica, valida e sanitiza
+    A->>PG: Transação (emails + email_payloads)
+    PG-->>A: OK (tracking_id)
+    A-->>C: 202 Accepted (tracking_id)
+
+    loop Polling (prioridade por categoria)
+        W->>PG: Lock atômico (PENDENTE / AGENDADO vencido)
+        PG-->>W: E-mail + payload
+        W->>S: Envia via SMTP (TLS + timeout)
+        alt Sucesso
+            S-->>W: 250 OK
+            W->>PG: status = ENVIADO, sent_at = NOW()
+        else Erro transitório (4xx / timeout)
+            S-->>W: Erro temporário
+            W->>PG: status = PENDENTE, next_retry_at (backoff)
+        else Erro permanente (5xx / tentativas esgotadas)
+            S-->>W: Erro definitivo
+            W->>PG: status = FALHA, error_code / error_message
+        end
+    end
+```
+
+### Máquina de Estados do E-mail (RN05)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDENTE: envio imediato
+    [*] --> AGENDADO: scheduled_at futuro
+    AGENDADO --> PENDENTE: horário atingido
+    AGENDADO --> PROCESSANDO: worker assume direto
+    AGENDADO --> CANCELADO: cancelamento atômico
+    PENDENTE --> PROCESSANDO: worker assume
+    PENDENTE --> CANCELADO: cancelamento atômico
+    PROCESSANDO --> ENVIADO: SMTP 250 OK
+    PROCESSANDO --> PENDENTE: retry (erro transitório)
+    PROCESSANDO --> FALHA: erro permanente ou max_attempts
+    ENVIADO --> [*]
+    FALHA --> [*]
+    CANCELADO --> [*]
+```
+
 ---
 
 ## 3. Modelo de Dados (PostgreSQL)
